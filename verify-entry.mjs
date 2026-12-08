@@ -1,63 +1,81 @@
-// verify-entry.mjs — reproduksi kondisi grader untuk program/v1 ini.
-// Gate (dari competition.yaml): /output/entry.txt UTF-8, 1..1000 karakter,
-// bukan hanya whitespace. Plus: determinisme (dua run byte-identik),
-// main.ts jalan di node22 tanpa dependensi, tanpa network, tanpa secret.
-// Usage: node verify-entry.mjs [path-ke-dir-entry]
-// Exit 0 bila semua lolos, 1 bila ada yang gagal. Tulis ringkasan ke stdout.
-import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
-import { existsSync, readFileSync, rmSync } from "node:fs";
+// verify-entry.mjs — local reproduction of the grader gates for this
+// program/v1 entry. Gates (competition.yaml): /output/entry.txt must be
+// UTF-8, 1..1000 characters, not only whitespace. Also checked here:
+// determinism (two runs byte-identical) and that main.ts runs on node22
+// with no dependencies, no network and no secrets.
+// Usage: node verify-entry.mjs [entry-dir]
+// Exits 0 when everything passes, 1 otherwise. Prints a summary.
+import { execFileSync as execFile } from "node:child_process";
+import * as crypto from "node:crypto";
+import * as fs from "node:fs";
 
-const dir = process.argv[2] ?? ".";
-const main = `${dir}/main.ts`;
-const fails = [];
-const passes = [];
-function check(name, ok, detail = "") {
-  (ok ? passes : fails).push(name);
-  console.log(`${ok ? "PASS" : "FAIL"} ${name}${detail ? " — " + detail : ""}`);
+const entryDir = process.argv[2] ?? ".";
+const entryMain = `${entryDir}/main.ts`;
+const failedChecks = [];
+const passedChecks = [];
+const abort = () => process.exit(1);
+
+function record(name, ok, detail = "") {
+  const bucket = ok ? passedChecks : failedChecks;
+  bucket.push(name);
+  const mark = ok ? "PASS" : "FAIL";
+  const extra = detail ? ` — ${detail}` : "";
+  console.log(`${mark} ${name}${extra}`);
 }
 
-if (!existsSync(main)) {
-  console.log("FAIL main.ts missing");
-  process.exit(1);
+if (!fs.existsSync(entryMain)) {
+  console.log("FAIL main.ts missing at " + entryMain);
+  abort();
 }
-const src = readFileSync(main, "utf8");
-check("no-network", !/fetch\(|http|WebSocket|net\.connect|child_process/.test(src));
-check("no-secrets", !/sk-ant-|sk-proj-|AIza|BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY/.test(src));
-check("no-env-reads", !/process\.env/.test(src), "program murni, tanpa env");
 
-const hashes = [];
-for (let run = 1; run <= 2; run++) {
-  rmSync("/output", { recursive: true, force: true });
-  try {
-    execFileSync("node", [main], { timeout: 55000, stdio: "pipe" });
-  } catch (e) {
-    check(`run-${run}-exits-0`, false, String(e.message).slice(0, 200));
-    process.exit(1);
+const source = fs.readFileSync(entryMain, "utf8");
+const networkPattern = /fetch\(|http|WebSocket|net\.connect|child_process/;
+record("no-network", !networkPattern.test(source));
+const secretPattern = /sk-ant-|sk-proj-|AIza|BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY/;
+record("no-secrets", !secretPattern.test(source));
+record("no-env-reads", !/process\.env/.test(source), "program murni, tanpa env");
+
+const runHashes = [];
+for (let run = 1; run < 3; run++) {
+  fs.rmSync("/output", { recursive: true, force: true });
+  try { // execute main.ts once
+    execFile("node", [entryMain], { timeout: 55000, stdio: "pipe" });
+  } catch (runError) {
+    record(`run-${run}-exits-0`, false, String(runError.message).slice(0, 200));
+    abort();
   }
-  check(`run-${run}-exits-0`, true);
-  if (!existsSync("/output/entry.txt")) {
-    check(`run-${run}-entry-exists`, false);
-    process.exit(1);
+  record(`run-${run}-exits-0`, true);
+  const entryPath = "/output/entry.txt";
+  if (!fs.existsSync(entryPath)) {
+    record(`run-${run}-entry-exists`, false);
+    abort();
   }
-  check(`run-${run}-entry-exists`, true);
-  const buf = readFileSync("/output/entry.txt");
-  hashes.push(createHash("sha256").update(buf).digest("hex"));
-  let text = null;
-  try {
-    text = buf.toString("utf8");
-    new TextDecoder("utf-8", { fatal: true }).decode(buf);
-    check(`run-${run}-strict-utf8`, true);
-  } catch {
-    check(`run-${run}-strict-utf8`, false);
-    process.exit(1);
+  record(`run-${run}-entry-exists`, true);
+  const bytes = fs.readFileSync(entryPath);
+  runHashes.push(crypto.createHash("sha256").update(bytes).digest("hex"));
+  let text = "";
+  let validUtf8 = true;
+  try { // strict UTF-8 decode
+    text = bytes.toString("utf8");
+    const decoder = new TextDecoder("utf-8", { fatal: true });
+    decoder.decode(bytes);
+  } catch (decodeErr) {
+    void decodeErr;
+    validUtf8 = false;
   }
-  check(`run-${run}-gate-1..1000-chars`, text.length >= 1 && text.length <= 1000, `${text.length} chars`);
-  check(`run-${run}-not-only-whitespace`, text.trim().length > 0);
-  check(`run-${run}-no-trailing-whitespace`, text === text.trimEnd(), "entry.txt harus tanpa whitespace akhir (hemat byte, tie-break ukuran)");
-  if (run === 2) {
-    check("deterministic-two-runs", hashes[0] === hashes[1], hashes[0].slice(0, 16));
+  record(`run-${run}-strict-utf8`, validUtf8);
+  if (!validUtf8) abort();
+  const inRange = text.length >= 1 && text.length <= 1000;
+  record(`run-${run}-gate-1..1000-chars`, inRange, `${text.length} chars`);
+  record(`run-${run}-not-only-whitespace`, text.trim().length > 0);
+  const noTrailing = text === text.trimEnd();
+  record(`run-${run}-no-trailing-whitespace`, noTrailing, "entry.txt harus tanpa whitespace akhir (hemat byte, tie-break ukuran)");
+  if (run > 1) {
+    const same = runHashes[0] === runHashes[1];
+    record("deterministic-two-runs", same, runHashes[0].slice(0, 16));
   }
 }
-console.log(`\n${passes.length} passed, ${fails.length} failed — sha256 ${hashes[0]}`);
-process.exit(fails.length ? 1 : 0);
+
+const summary = `${passedChecks.length} passed, ${failedChecks.length} failed — sha256 ${runHashes[0]}`;
+console.log(`\n${summary}`);
+process.exit(failedChecks.length ? 1 : 0);
